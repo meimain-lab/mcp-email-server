@@ -12,7 +12,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email import encoders
-from email.header import Header
+from email.errors import HeaderParseError
+from email.header import Header, decode_header, make_header
 from email.headerregistry import Address, AddressHeader
 from email.message import EmailMessage, Message
 from email.mime.base import MIMEBase
@@ -909,6 +910,52 @@ def _decoded_payload(message: Message) -> bytes | None:
     return payload if isinstance(payload, bytes) else None
 
 
+_FILENAME_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+_LEAKED_RFC2231_SEGMENT = re.compile(r"(?:file)?name\*\d+\*?\s*=", re.IGNORECASE)
+_HEADER_LINE_FOLD = re.compile(r"\r?\n(?=[ \t])")
+_FILENAME_HEADERS = frozenset({"content-disposition", "content-type"})
+
+
+def _filename_from_joined_continuations(part: Message) -> str | None:
+    """Join RFC 2231 continuations first, then decode RFC 2047 encoded-words.
+
+    Some senders (for example the Zhejiang highway e-invoice platform) split a
+    single RFC 2047 encoded-word across ``filename*0``/``filename*1``. The
+    modern header parser decodes encoded-words before it splits parameters, so
+    the ``"; filename*1="`` separator leaks into the decoded name. compat32
+    joins the continuations first, which leaves whole encoded-words to decode.
+    """
+    probe = Message()  # compat32 parameter handling
+    for name, value in part.raw_items():
+        if name.lower() in _FILENAME_HEADERS and isinstance(value, str):
+            probe[name] = _HEADER_LINE_FOLD.sub("", value)
+    joined = probe.get_filename()
+    if not isinstance(joined, str) or not joined:
+        return None
+    try:
+        decoded = str(make_header(decode_header(joined))).strip()
+    except (HeaderParseError, LookupError, UnicodeError):
+        return None
+    if not decoded or _FILENAME_CONTROL_CHARACTERS.search(decoded) or _LEAKED_RFC2231_SEGMENT.search(decoded):
+        return None
+    return decoded
+
+
+def _part_filename(part: Message) -> str | None:
+    """Return a MIME part's filename, repairing names that leaked RFC 2231 syntax.
+
+    Well-formed names are returned exactly as ``get_filename`` reports them. Only
+    a name containing control characters or a leaked ``name*N=`` segment is
+    re-derived from the raw parameters; if that fails, the original is kept.
+    """
+    filename = part.get_filename()
+    if not isinstance(filename, str):
+        return None
+    if not (_FILENAME_CONTROL_CHARACTERS.search(filename) or _LEAKED_RFC2231_SEGMENT.search(filename)):
+        return filename
+    return _filename_from_joined_continuations(part) or filename
+
+
 _CALENDAR_CONTENT_TYPES = frozenset({"text/calendar", "application/ics", "text/x-vcalendar"})
 
 
@@ -917,7 +964,7 @@ def _calendar_part_priority(part: Message, is_attachment: bool) -> int | None:
     content_type = part.get_content_type()
     if part.is_multipart() or content_type == "message/rfc822":
         return None
-    filename = part.get_filename()
+    filename = _part_filename(part)
     calendar_type = content_type in _CALENDAR_CONTENT_TYPES
     if not calendar_type and not (isinstance(filename, str) and filename.lower().endswith(".ics")):
         return None
@@ -1644,7 +1691,7 @@ class EmailClient:
         content_disposition = str(part.get("Content-Disposition", "")).lower()
         if "attachment" in content_disposition or part.get_content_type() == "message/rfc822":
             return True
-        filename = part.get_filename()
+        filename = _part_filename(part)
         # Be defensive: only trust real string filenames. (Unconfigured MagicMock
         # instances in older tests return truthy MagicMock objects from
         # ``get_filename`` and would otherwise misclassify text parts.)
@@ -1705,7 +1752,7 @@ class EmailClient:
         for part, is_attachment in self._iter_content_parts(message, signed_content_only=signed_content_only):
             if not is_attachment:
                 continue
-            filename = part.get_filename()
+            filename = _part_filename(part)
             if not isinstance(filename, str) or not filename:
                 continue
             if filename == name:
@@ -1789,7 +1836,7 @@ class EmailClient:
         for part, is_attachment in self._iter_content_parts(content, signed_content_only=decrypted):
             content_type = part.get_content_type()
             if is_attachment:
-                filename = part.get_filename()
+                filename = _part_filename(part)
                 if isinstance(filename, str) and filename:
                     attachments.append(filename)
             elif content_type == "text/plain":

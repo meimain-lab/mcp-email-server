@@ -1710,3 +1710,80 @@ class TestForwardEightBitTransport:
 
         assert [item.status for item in outcome.outcomes] == ["succeeded"]
         smtp.data.assert_awaited_once()
+
+
+def _q_encode(text: str) -> str:
+    """RFC 2047 Q-encode text, keeping the ASCII characters the sender left bare."""
+    return "".join(
+        char
+        if char.isascii() and (char.isalnum() or char in "+-")
+        else "".join(f"={byte:02X}" for byte in char.encode())
+        for char in text
+    )
+
+
+def _split_encoded_word_message(head: str, middle: str, tail: str, payload: bytes) -> bytes:
+    """Build a message whose filename splits one RFC 2047 encoded-word across RFC 2231 segments.
+
+    This mirrors the header shape sent by the Zhejiang highway e-invoice platform:
+    ``filename*0="=?UTF-8?Q?<head>"; filename*1="<middle>?= =?UTF-8?Q?<tail>?="``.
+    """
+    segment_0 = f"=?UTF-8?Q?{_q_encode(head)}"
+    segment_1 = f"{_q_encode(middle)}?= =?UTF-8?Q?{_q_encode(tail)}?="
+    encoded_payload = base64.b64encode(payload).decode()
+    return (
+        "MIME-Version: 1.0\r\n"
+        "From: invoice@example.test\r\n"
+        "To: user@example.test\r\n"
+        "Subject: invoice\r\n"
+        'Content-Type: multipart/mixed; boundary="b1"\r\n'
+        "\r\n"
+        "--b1\r\n"
+        "Content-Type: text/plain; charset=UTF-8\r\n"
+        "\r\n"
+        "See attachment.\r\n"
+        "--b1\r\n"
+        f'Content-Type: application/octet-stream; \r\n\tname*0="{segment_0}"; \r\n\tname*1="{segment_1}"\r\n'
+        f'Content-Disposition: attachment; \r\n\tfilename*0="{segment_0}"; \r\n\tfilename*1="{segment_1}"\r\n'
+        "Content-Transfer-Encoding: base64\r\n"
+        "\r\n"
+        f"{encoded_payload}\r\n"
+        "--b1--\r\n"
+    ).encode()
+
+
+@pytest.mark.asyncio
+async def test_encoded_word_split_across_rfc2231_segments_is_listed_and_fetched(email_client):
+    payload = b"PK\x03\x04toll invoice"
+    raw_email = _split_encoded_word_message("浙A00000[测试]+", "2026", "01011200+9.90元.zip", payload)
+    expected = "浙A00000[测试]+202601011200+9.90元.zip"
+
+    # The stdlib default policy alone leaks the continuation separator into the name.
+    assert "filename*1=" in BytesParser(policy=default).parsebytes(raw_email).get_payload()[1].get_filename()
+    assert email_client._parse_email_data(raw_email, "1")["attachments"] == [expected]
+
+    mock_imap = AsyncMock()
+    mock_imap.login.return_value = MagicMock(result="OK", lines=[])
+    mock_imap.select.return_value = ("OK", [b"1"])
+    fetch_data = [b"1 FETCH (BODY[] {%d}" % len(raw_email), bytearray(raw_email), b")"]
+    with (
+        patch.object(email_client, "_connect_imap", AsyncMock(return_value=mock_imap)),
+        patch.object(email_client, "_fetch_email_with_formats", AsyncMock(return_value=fetch_data)),
+    ):
+        result = await email_client.fetch_attachment("1", expected)
+    assert result["content"] == payload
+
+
+def test_part_filename_keeps_original_when_repair_is_impossible():
+    from mcp_email_server.emails.classic import _part_filename
+
+    part = EmailMessage()
+    part["Content-Disposition"] = 'attachment; filename*0="=?x-unknown-charset?Q?abc"; filename*1="def?="'
+    part.set_payload(b"data")
+    # The unknown charset cannot be decoded, so the reported name stays as get_filename returns it.
+    assert _part_filename(part) == part.get_filename()
+
+    well_formed = EmailMessage()
+    well_formed.add_attachment(b"x", maintype="application", subtype="pdf", filename="发票 2026.pdf")
+    attachment = well_formed.get_payload()[0]
+    assert _part_filename(attachment) == attachment.get_filename() == "发票 2026.pdf"
